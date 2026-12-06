@@ -10,7 +10,8 @@ STAGES = ("observe", "normalize", "match", "score", "verdict")
 POLICIES = ("enforce", "log")
 DEFAULT_POLICY = "enforce"
 SOURCES = ("dhcp", "lldp", "http", "oui")
-PROFILE_ORDER = ("iot", "android", "camera", "printer", "phone", "windows")
+# 固定画像次序：视窗、电话、打印机、摄像头、安卓、物联（同分时据此取值，保证可重复）
+PROFILE_ORDER = ("windows", "phone", "printer", "camera", "android", "iot")
 HEX = "0123456789abcdef"
 MAX_TEXT = 64
 CONFIDENT_AT = 60
@@ -18,7 +19,7 @@ PROBABLE_AT = 30
 AMBIGUITY_GAP = 15
 SCORE_CAP = 100
 RULES = {
-    ("dhcp", "MSFT 5.0"): ("windows", 20),
+    ("dhcp", "MSFT 5.0"): ("windows", 30),
     ("dhcp", "android-dhcp"): ("android", 25),
     ("http", "Mozilla/5.0 (Windows NT"): ("windows", 20),
     ("http", "Mozilla/5.0 (X11; Linux"): ("iot", 25),
@@ -35,7 +36,7 @@ RULES = {
 def _text(value, limit):
     if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
-    if not 1 <= len(value) <= 32:
+    if not 1 <= len(value) <= limit:
         raise ValueError(ERROR)
     if value != value.strip():
         raise ValueError(ERROR)
@@ -62,7 +63,7 @@ def _mac(value):
 
 def canonical_observation(raw):
     """Serialize an observation into compact canonical bytes."""
-    return json.dumps(raw, sort_keys=False, ensure_ascii=True, separators=(",", ":")).encode(
+    return json.dumps(raw, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode(
         "ascii"
     )
 
@@ -172,22 +173,30 @@ def score_evidence(state):
     for record in state["evidence"]:
         if not record["profile"]:
             continue
-        bucket = buckets.setdefault(record["profile"], {"score": 0, "sources": 0})
-        bucket["score"] += record["weight"]
-        bucket["sources"] += 1
+        bucket = buckets.setdefault(
+            record["profile"], {"weight_sum": 0, "sources": set()}
+        )
+        bucket["weight_sum"] += record["weight"]
+        bucket["sources"].add(record["source"])
     totals = {}
     for profile, bucket in buckets.items():
-        totals[profile] = min(
-            SCORE_CAP, bucket["score"] + 5 * (bucket["sources"] - 1)
-        )
+        # 权重按画像分别累加；同一画像每多一个不同来源再加 10 分；单项总分封顶 100。
+        extra_sources = len(bucket["sources"]) - 1
+        totals[profile] = min(SCORE_CAP, bucket["weight_sum"] + 10 * extra_sources)
+    rank_index = {profile: index for index, profile in enumerate(PROFILE_ORDER)}
     ranked = sorted(
-        totals.items(), key=lambda item: (-item[1], PROFILE_ORDER.index(item[0]))
+        totals.items(),
+        key=lambda item: (-item[1], rank_index.get(item[0], len(PROFILE_ORDER))),
     )
     top_profile = ranked[0][0] if ranked else ""
     top_score = ranked[0][1] if ranked else 0
     second_score = ranked[1][1] if len(ranked) > 1 else 0
-    ambiguous = second_score >= PROBABLE_AT and top_score - second_score <= AMBIGUITY_GAP
-    if top_score > CONFIDENT_AT:
+    # 第二名不低于 30 且与第一名相差小于 15 才判歧义；相差等于 15 不算歧义。
+    ambiguous = (
+        second_score >= PROBABLE_AT
+        and top_score - second_score < AMBIGUITY_GAP
+    )
+    if top_score >= CONFIDENT_AT:
         level = "confident"
     elif top_score >= PROBABLE_AT:
         level = "probable"
@@ -212,16 +221,17 @@ def apply_verdict(state, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if state.get("state") != "scored":
         return state
-    if not state["profile"]:
+    if not state["profile"] or state["level"] == "unknown":
         result = "unknown"
     elif state["ambiguous"]:
+        # 歧义在强制与记录两种策略下都进入复核。
         result = "review"
     elif state["level"] == "confident":
+        # 强制策略下确信放行；记录策略下确信只记录。
         result = "permit" if policy == "enforce" else "logged"
-    elif state["level"] == "probable":
-        result = "logged"
-    else:
-        result = "unknown"
+    else:  # level == "probable"
+        # 强制策略下可能复检；记录策略下可能只记录。
+        result = "review" if policy == "enforce" else "logged"
     out = dict(state)
     out["result"] = result
     out["policy"] = policy
@@ -237,7 +247,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: index + 2]),
+        "stages": list(STAGES[: index + 1]),
         "mac": "",
         "profile": "",
         "score": 0,
